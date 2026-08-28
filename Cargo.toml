@@ -91,7 +91,7 @@ rtnetlink = "0.18"
 netlink-packet-route = "0.25.1"
 futures = "0.3.30"
 realm_io = "0.5.3"
-sdjournal = "=0.1.21"
+sdjournal = "=0.1.22"
 unitbus = { version = "=0.1.7", default-features = false, features = [
     "blocking",
     "config",
