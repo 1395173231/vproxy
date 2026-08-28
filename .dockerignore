@@ -1,0 +1,7 @@
+# Keep local build and runtime noise out of the Docker build context.
+.git
+.github
+.idea
+target
+.env
+*.log

@@ -30,3 +30,7 @@ scripts/
 AGENTS.md
 .agents/*
 .codex/*
+
+# Local Docker Compose secrets and overrides
+.env
+docker-compose.override.yml

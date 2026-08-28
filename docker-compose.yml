@@ -1,0 +1,51 @@
+# Build the local vproxy image from the current checkout. The image name can be
+# overridden in .env with VPROXY_IMAGE.
+name: vproxy
+
+services:
+  vproxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: "${VPROXY_IMAGE:-ahhhliu/vproxy:local}"
+    entrypoint: ["/usr/local/bin/vproxy-entrypoint.sh"]
+    pull_policy: build
+    network_mode: host
+    # host networking is required for the host-routed source CIDR to be used.
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 15s
+    environment:
+      VPROXY_PORT: "${VPROXY_PORT:-8100}"
+      VPROXY_BIND: "${VPROXY_BIND:-127.0.0.1:${VPROXY_PORT:-8100}}"
+      SUBNET: "${SUBNET:-}"
+      VPROXY_CIDR_RANGE: "${VPROXY_CIDR_RANGE:-}"
+      VPROXY_FALLBACK: "${VPROXY_FALLBACK:-}"
+      VPROXY_USERNAME: "${VPROXY_USERNAME:-}"
+      VPROXY_STICKY_BIND: "${VPROXY_STICKY_BIND:-}"
+      VPROXY_STICKY_SECRET: "${VPROXY_STICKY_SECRET:-}"
+      VPROXY_STICKY_LIFETIME: "${VPROXY_STICKY_LIFETIME:-10m}"
+      VPROXY_STICKY_MAX_IPS: "${VPROXY_STICKY_MAX_IPS:-64}"
+      VPROXY_STICKY_SEED: "${VPROXY_STICKY_SEED:-}"
+      VPROXY_STICKY_TLS_CERT: "${VPROXY_STICKY_TLS_CERT:-}"
+      VPROXY_STICKY_TLS_KEY: "${VPROXY_STICKY_TLS_KEY:-}"
+      STATE_DIRECTORY: "${VPROXY_STATE_DIRECTORY:-/var/lib/vproxy}"
+      VPROXY_PASSWORD: "${VPROXY_PASSWORD:-}"
+      VPROXY_LOG: "${VPROXY_LOG:-info}"
+      HEALTHCHECK_HOST: "${HEALTHCHECK_HOST:-127.0.0.1}"
+      HEALTHCHECK_URL: "${HEALTHCHECK_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
+      HEALTHCHECK_TIMEOUT: "${HEALTHCHECK_TIMEOUT:-5}"
+      HEALTHCHECK_CONNECT_TIMEOUT: "${HEALTHCHECK_CONNECT_TIMEOUT:-2}"
+    volumes:
+      - type: volume
+        source: vproxy-state
+        target: /var/lib/vproxy
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/check_proxy.sh"]
+      interval: 30s
+      timeout: 10s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  vproxy-state:
