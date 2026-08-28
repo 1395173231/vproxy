@@ -243,8 +243,12 @@ struct Handler {
 
 impl From<Context> for Handler {
     fn from(ctx: Context) -> Self {
-        let authenticator = match (ctx.auth.username, ctx.auth.password) {
-            (Some(username), Some(password)) => Authenticator::Password { username, password },
+        let authenticator = match (ctx.sticky, ctx.auth.username, ctx.auth.password) {
+            // A sticky listener always authenticates against the shared secret.
+            (Some(sticky), _, _) => Authenticator::Sticky(sticky),
+            (None, Some(username), Some(password)) => {
+                Authenticator::Password { username, password }
+            }
             _ => Authenticator::None,
         };
 

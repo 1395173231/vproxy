@@ -1,4 +1,4 @@
-use std::{future::Future, io::Error};
+use std::{future::Future, io::Error, sync::Arc};
 
 use password::{Request, Response, Status::*};
 use tokio::net::TcpStream;
@@ -6,6 +6,7 @@ use tokio::net::TcpStream;
 use crate::{
     ext::Extension,
     server::socks::proto::{AsyncStreamOperation, Method, UsernamePassword, handshake::password},
+    sticky::{StickyAuth, ct_eq},
 };
 
 /// Trait for SOCKS authentication methods.
@@ -24,6 +25,7 @@ pub trait Auth: Send {
 pub enum AuthAdaptor {
     NoAuth(NoAuth),
     Password(Password),
+    Sticky(Sticky),
 }
 
 impl AuthAdaptor {
@@ -38,6 +40,12 @@ impl AuthAdaptor {
     pub fn password<S: Into<String>>(username: S, password: S) -> Self {
         AuthAdaptor::Password(Password::new(username, password))
     }
+
+    // Create a new [`AuthAdaptor`] instance that leases a sticky source address.
+    #[inline]
+    pub fn sticky(sticky: Arc<StickyAuth>) -> Self {
+        AuthAdaptor::Sticky(Sticky { inner: sticky })
+    }
 }
 
 impl Auth for AuthAdaptor {
@@ -48,6 +56,7 @@ impl Auth for AuthAdaptor {
         match self {
             Self::NoAuth(auth) => auth.method(),
             Self::Password(auth) => auth.method(),
+            Self::Sticky(auth) => auth.method(),
         }
     }
 
@@ -56,6 +65,7 @@ impl Auth for AuthAdaptor {
         match self {
             Self::NoAuth(auth) => auth.execute(stream).await,
             Self::Password(auth) => auth.execute(stream).await,
+            Self::Sticky(auth) => auth.execute(stream).await,
         }
     }
 }
@@ -104,7 +114,7 @@ impl Auth for Password {
 
         // Check if the username and password are correct
         let is_equal = req.user_pass.username.starts_with(&self.inner.username)
-            && req.user_pass.password.eq(&self.inner.password);
+            && ct_eq(&req.user_pass.password, &self.inner.password);
 
         let resp = Response::new(if is_equal { Succeeded } else { Failed });
         resp.write_to_async_stream(stream).await?;
@@ -117,5 +127,36 @@ impl Auth for Password {
         } else {
             Err(Error::other("username or password is incorrect"))
         }
+    }
+}
+
+/// Shared-secret authentication that leases a sticky source address.
+pub struct Sticky {
+    inner: Arc<StickyAuth>,
+}
+
+impl Auth for Sticky {
+    type Output = std::io::Result<Extension>;
+
+    #[inline]
+    fn method(&self) -> Method {
+        Method::Password
+    }
+
+    async fn execute(&self, stream: &mut TcpStream) -> Self::Output {
+        let req = Request::retrieve_from_async_stream(stream).await?;
+        let result = self
+            .inner
+            .authenticate(&req.user_pass.username, &req.user_pass.password);
+
+        // SOCKS5 username/password auth has no richer status than pass or fail,
+        // so a full lease table and a bad secret look the same to the client.
+        let resp = Response::new(if result.is_ok() { Succeeded } else { Failed });
+        resp.write_to_async_stream(stream).await?;
+
+        result.map_err(|error| {
+            tracing::debug!("[SOCKS5] sticky authentication failed: {error}");
+            Error::other("sticky authentication failed")
+        })
     }
 }

@@ -1,4 +1,5 @@
 use std::{
+    net::IpAddr,
     num::NonZeroU64,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -14,6 +15,11 @@ pub enum Extension {
     TTL(u64),
     Range(u64),
     Session(u64),
+    /// An outbound source address leased by the sticky allocator.
+    ///
+    /// Unlike the hash-derived variants, this carries the exact address to bind,
+    /// so the sticky server can hand out addresses it has recorded ownership of.
+    Bound(IpAddr),
 }
 
 impl Extension {

@@ -1,6 +1,7 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
 use super::{AuthMode, Connector};
+use crate::sticky::StickyAuth;
 
 /// Server context containing configuration and runtime parameters.
 ///
@@ -22,4 +23,10 @@ pub struct Context {
 
     /// Network connector for establishing outbound connections
     pub connector: Connector,
+
+    /// Sticky lease authenticator.
+    ///
+    /// When set, this listener authenticates against the shared sticky secret and
+    /// leases outbound addresses instead of using [`Context::auth`].
+    pub sticky: Option<Arc<StickyAuth>>,
 }

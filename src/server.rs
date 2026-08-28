@@ -8,9 +8,12 @@ mod runtime;
 mod socks;
 
 use std::{
+    future::Future,
     io::{self as std_io, IsTerminal},
     net::SocketAddr,
     num::NonZeroUsize,
+    pin::Pin,
+    sync::Arc,
     time::Duration,
 };
 
@@ -25,9 +28,16 @@ use self::{
     auto::AutoDetectServer, context::Context, handle::Handle, http::HttpServer,
     masque::MasqueServer, runtime::Runtime, socks::Socks5Server,
 };
-use crate::{AuthMode, BootArgs, Proxy, Result, connect::Connector};
+use crate::{
+    AuthMode, BootArgs, Proxy, Result,
+    connect::Connector,
+    sticky::{Limits, StickyAllocator, StickyAuth},
+};
 
 const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A started proxy server, erased so both listeners can be joined uniformly.
+type ServerFuture = Pin<Box<dyn Future<Output = std_io::Result<()>> + Send>>;
 // A bounded default that accommodates common QUIC packets without reserving a
 // maximum-sized UDP datagram for every active relay.
 const MAX_UDP_RELAY_PAYLOAD_SIZE: usize = 1_500;
@@ -144,54 +154,155 @@ pub fn run(args: BootArgs) -> Result<()> {
             args.bind,
         );
 
-        let context = move |auth: AuthMode| Context {
-            auth,
-            bind: args.bind,
-            concurrent: args.concurrent,
-            connect_timeout: args.connect_timeout,
-            connector: Connector::new(
-                args.cidr,
-                args.cidr_range,
-                args.fallback,
-                args.connect_timeout,
-                #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-                args.tcp_user_timeout,
-                args.reuseaddr,
-            ),
+        let bind = args.bind;
+        let concurrent = args.concurrent;
+        let connect_timeout = args.connect_timeout;
+        let connector = Connector::new(
+            args.cidr,
+            args.cidr_range,
+            args.fallback.clone(),
+            args.connect_timeout,
+            #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+            args.tcp_user_timeout,
+            args.reuseaddr,
+        );
+
+        // Built before any listener so a misconfigured sticky port fails at
+        // startup rather than on its first request.
+        let sticky = sticky_runtime(&args, &connector)?;
+
+        let context = {
+            let connector = connector.clone();
+            move |auth: AuthMode| Context {
+                auth,
+                bind,
+                concurrent,
+                connect_timeout,
+                connector,
+                sticky: None,
+            }
         };
 
-        match args.proxy {
-            Proxy::Http { auth } => HttpServer::new(context(auth))?.start(handle).await,
+        let primary: ServerFuture = match args.proxy {
+            Proxy::Http { auth } => Box::pin(HttpServer::new(context(auth))?.start(handle.clone())),
             Proxy::Https {
                 auth,
                 tls_cert,
                 tls_key,
-            } => {
+            } => Box::pin(
                 HttpServer::new(context(auth))?
                     .with_https(tls_cert, tls_key)?
-                    .start(handle)
-                    .await
+                    .start(handle.clone()),
+            ),
+            Proxy::Socks5 { auth } => {
+                Box::pin(Socks5Server::new(context(auth))?.start(handle.clone()))
             }
-            Proxy::Socks5 { auth } => Socks5Server::new(context(auth))?.start(handle).await,
             Proxy::Quic {
                 auth,
                 tls_cert,
                 tls_key,
             } => {
-                MasqueServer::new(context(auth), tls_cert, tls_key)?
-                    .start(handle)
-                    .await
+                Box::pin(MasqueServer::new(context(auth), tls_cert, tls_key)?.start(handle.clone()))
             }
             Proxy::Auto {
                 auth,
                 tls_cert,
                 tls_key,
-            } => {
-                AutoDetectServer::new(context(auth), tls_cert, tls_key)?
-                    .start(handle)
-                    .await
-            }
-        }
-        .map_err(Into::into)
+            } => Box::pin(
+                AutoDetectServer::new(context(auth), tls_cert, tls_key)?.start(handle.clone()),
+            ),
+        };
+
+        serve(primary, sticky, handle).await.map_err(Into::into)
     })
+}
+
+/// Builds the sticky listener when `--sticky-bind` is set.
+///
+/// The sticky port authenticates against one shared secret and derives
+/// outbound addresses, so it needs a CIDR block to draw from and a port of its
+/// own.
+fn sticky_runtime(args: &BootArgs, connector: &Connector) -> Result<Option<AutoDetectServer>> {
+    let Some(sticky_bind) = args.sticky_bind else {
+        return Ok(None);
+    };
+
+    let invalid =
+        |message: &str| std_io::Error::new(std_io::ErrorKind::InvalidInput, message.to_owned());
+
+    // Clap enforces that --sticky-secret accompanies --sticky-bind.
+    let secret = args
+        .sticky_secret
+        .clone()
+        .ok_or_else(|| invalid("--sticky-bind requires --sticky-secret"))?;
+    if secret.is_empty() {
+        return Err(invalid("--sticky-secret must not be empty").into());
+    }
+    // Basic credentials are split on their last ':', so a secret containing one
+    // would silently take part of itself to be the username. Refuse it here
+    // instead of failing every request with an opaque 403.
+    if secret.contains(':') {
+        return Err(invalid("--sticky-secret must not contain ':'").into());
+    }
+
+    // Without a block there is exactly one source address, so nothing to pin.
+    let cidr = args
+        .cidr
+        .ok_or_else(|| invalid("--sticky-bind requires --cidr"))?;
+
+    if sticky_bind == args.bind {
+        return Err(invalid("--sticky-bind must differ from --bind").into());
+    }
+
+    let limits = Limits {
+        default_lifetime: args.sticky_lifetime,
+        max_ips: args.sticky_max_ips,
+    };
+
+    let allocator = Arc::new(StickyAllocator::new(cidr, limits, args.sticky_seed));
+    let context = Context {
+        auth: AuthMode {
+            username: None,
+            password: None,
+        },
+        bind: sticky_bind,
+        concurrent: args.concurrent,
+        connect_timeout: args.connect_timeout,
+        connector: connector.clone(),
+        sticky: Some(Arc::new(StickyAuth::new(secret, Arc::clone(&allocator)))),
+    };
+
+    let server = AutoDetectServer::new(
+        context,
+        args.sticky_tls_cert.clone(),
+        args.sticky_tls_key.clone(),
+    )?;
+
+    tracing::info!(
+        %cidr,
+        max_ips = limits.max_ips,
+        "sticky lease port enabled on {sticky_bind}",
+    );
+
+    Ok(Some(server))
+}
+
+/// Runs the primary listener, plus the sticky listener when set.
+///
+/// Sticky leases are pure derivations, so unlike the primary listener there is
+/// nothing to sweep, flush, or shut down: the sticky server joins and ends.
+async fn serve(
+    primary: ServerFuture,
+    sticky: Option<AutoDetectServer>,
+    handle: Handle,
+) -> std_io::Result<()> {
+    let Some(sticky) = sticky else {
+        return primary.await;
+    };
+
+    // `join!` rather than `try_join!`, so both listeners drain their connections
+    // even if the other has already returned.
+    let (primary, sticky) = tokio::join!(primary, sticky.start(handle));
+
+    primary.and(sticky)
 }

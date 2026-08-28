@@ -53,8 +53,10 @@ pub struct Socks5Server {
 impl Socks5Acceptor {
     /// Create a new [`Socks5Acceptor`] instance.
     pub fn new(ctx: Context) -> Self {
-        let auth = match (ctx.auth.username, ctx.auth.password) {
-            (Some(username), Some(password)) => AuthAdaptor::password(username, password),
+        let auth = match (ctx.sticky, ctx.auth.username, ctx.auth.password) {
+            // A sticky listener always authenticates against the shared secret.
+            (Some(sticky), _, _) => AuthAdaptor::sticky(sticky),
+            (None, Some(username), Some(password)) => AuthAdaptor::password(username, password),
             _ => AuthAdaptor::no(),
         };
 

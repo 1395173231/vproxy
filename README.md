@@ -74,6 +74,50 @@ cargo install vproxy
 docker run --rm -it ghcr.io/0x676e67/vproxy:latest run http
 ```
 
+### Docker Compose (single rotating vproxy)
+
+The repository includes a local Docker Compose definition for running one
+`vproxy` instance. A single instance is sufficient for CIDR/source-address
+rotation, so no additional GOST or Nginx load-balancing layer is required.
+
+```bash
+cp .env.example .env
+# Edit .env; set SUBNET to a routed CIDR when source-address rotation is needed.
+# On Linux, explicitly configure the host route/sysctl before starting:
+bash ./setup-network.sh   # only when SUBNET is non-empty
+bash ./start.sh
+```
+
+The service listens on `VPROXY_BIND` (the default is `127.0.0.1:8100`) and is
+built from the current checkout. Check its state and logs with:
+
+```bash
+docker compose ps
+docker compose logs -f vproxy
+```
+
+A blank `SUBNET` is valid and uses the host's normal source address. CIDR
+rotation is Linux-first: `network_mode: host` and a host route for the CIDR are
+required. `setup-network.sh` is an explicit, opt-in helper that applies the
+necessary Linux sysctl and local route; `start.sh` never changes host networking
+implicitly. The healthcheck performs an outbound request through the SOCKS5
+proxy, so set `HEALTHCHECK_URL` to an internal endpoint in offline environments.
+Set both `VPROXY_USERNAME` and `VPROXY_PASSWORD` in `.env` to enable SOCKS5
+authentication, and keep that file private. Keep `VPROXY_BIND` on loopback unless
+remote clients are intended.
+
+If callers need a second, sticky endpoint with fixed per-session addresses, set
+`VPROXY_STICKY_BIND` and `VPROXY_STICKY_SECRET` in `.env` (and keep `SUBNET`
+configured). The primary listener remains a normal rotating SOCKS5 proxy; the
+optional endpoint accepts usernames in the form
+`user_<id>-session_<sid>-lifetime_<dur>-number_<n>` and uses the shared secret as
+the password. Lease addresses are derived, not stored, so no volume or state
+file is needed.
+
+On Windows or macOS Docker Desktop, ordinary SOCKS5 proxying can still be run
+with `docker compose up -d --build`, but host networking and non-local CIDR
+source rotation do not have the same semantics as Linux.
+
 ### Note
 
 If you run the program as root, it will automatically configure the sysctl `net.ipv6.ip_nonlocal_bind=1`, `net.ipv6.conf.all.disable_ipv6`, and `ip route add local 2001:470:e953::/48 dev lo` for you. Otherwise you will need to configure these settings manually.
@@ -209,15 +253,81 @@ The auto-detection server automatically identifies the protocol type and routes 
 
 - TTL Extension
 
-Append `-ttl-` to the username, where TTL is a fixed value (e.g., `username-ttl-2`). The TTL value is the number of requests that can be made with the same IP. When the TTL value is reached, the IP will be changed.
+Append `-ttl-` to the username, where TTL is a number of **seconds** (e.g., `username-ttl-2`). The IP is derived from the current wall-clock time rounded down to a multiple of that value, so it changes when the window rolls over. Note that the window is aligned to the clock rather than to first use: every caller sharing a TTL value rotates at the same instant, and a request made near the end of a window keeps its IP only until the boundary.
 
 - Session Extension
 
 Append `-session-id` to the username, where session is a fixed value and ID is an arbitrary random value (e.g., `username-session-123456`). Keep the Session ID unchanged to use a fixed IP.
 
+This mapping is stateless: the ID is hashed onto a slot in the CIDR, with no lease record. Two different IDs can therefore hash to the same IP, and there is no expiry. For addresses that are stable per session *and* rotate on a schedule, see [Sticky Leases](#sticky-leases).
+
 - Range Extension
 
 Append `-range-id` to the username, where range is a fixed value and ID is any random value (e.g. `username-range-123456`). By keeping the Range ID unchanged, you can use a fixed CIDR range in a fixed range. in addition, you must set the startup parameter `--cidr-range`, and the length is within a valid range.
+
+### Sticky Leases
+
+`--sticky-bind` adds a second listener whose source addresses are **derived, not drawn from a table**: the leased address is a pure function of the username and the wall clock, so the same username maps onto the same IP for the whole window, in every process, across restarts — with nothing stored on disk.
+
+The port speaks HTTP, HTTPS and SOCKS5 at once (auto-detected from the first byte). Every caller presents the same shared secret as its password, and selects behaviour through the username:
+
+```
+user_<id>-session_<sid>-lifetime_<dur>-number_<n>
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `user_` | yes | Namespace that seeds the derivation. Two users with the same session name still get different addresses. |
+| `session_` | no | Session to pin. Omit it to get a fresh address per connection. |
+| `lifetime_` | no | Wall-clock window the lease is derived for. `30s` / `10m` / `1h` / `7d`, a bare second count, or `forever` (also `permanent`, `inf`, `0`) for a lease that never moves. Defaults to `--sticky-lifetime`. |
+| `number_` | no | Pool size: that many addresses are derived per window and rotated through, one step at a time. Defaults to 1, clamped to `--sticky-max-ips`. |
+
+Fields may appear in any order and only `user_` is required. An unrecognised key is rejected rather than silently defaulted, so a typo such as `lifetimee_1h` fails loudly.
+
+The derivation is
+
+```text
+address = H(seed, user, session, window, index) mapped onto --cidr
+```
+
+with a fixed algorithm and a compile-time default seed (override with `--sticky-seed` / `VPROXY_STICKY_SEED`; changing the seed remaps every lease at once). Because the result depends only on those inputs, a restart — or a second replica behind the same secret — reproduces the same mapping, and there is no lease file, no flush, and nothing to lose on a hard kill.
+
+Like the `-ttl-` extension, `lifetime_` is aligned to the wall clock rather than to first use: every lease sharing a window length rotates at the same instant, and a request made near the end of a window keeps its IP only until the boundary. Use `forever` when the address must not move at all.
+
+```bash
+vproxy run --bind 127.0.0.1:1080 -i 2001:470:70c6::/48 \
+  --sticky-bind 0.0.0.0:1081 \
+  --sticky-lifetime 10m \
+  http -u test -p test
+```
+
+`--sticky-bind` requires `--cidr` (without a block there is only one source address to hand out) and must differ from `--bind`. The main port keeps its existing credentials and stateless extensions; only the sticky port uses the shared secret.
+
+Pass the secret through `VPROXY_STICKY_SECRET` rather than `--sticky-secret` where you can, since a command line argument is visible to other users via `ps`. The secret may not contain `:`.
+
+```shell
+# One session, ten requests, one address
+$ for i in `seq 1 10`; do curl -x "http://user_alice-session_a1-lifetime_1h:$SECRET@127.0.0.1:1081" https://api6.ipify.org; done
+2001:470:70c6:93ee:9b7c:b4f9:4913:22f5   # ...identical for all ten
+
+# A pool of ten addresses, rotating one step at a time
+$ for i in `seq 1 4`; do curl -x "http://user_alice-session_pool-lifetime_1h-number_10:$SECRET@127.0.0.1:1081" https://api6.ipify.org; done
+2001:470:70c6:1b3a:...:0001
+2001:470:70c6:7f21:...:0002
+2001:470:70c6:c4e8:...:0003
+2001:470:70c6:1b3a:...:0004   # a new address per step, until the window rolls over
+
+# A permanent lease, identical across restarts
+$ curl -x "http://user_bob-session_fixed-lifetime_forever:$SECRET@127.0.0.1:1081" https://api6.ipify.org
+```
+
+The same lease is served to every protocol, so HTTP and SOCKS5 requests carrying the same username share one address.
+
+#### Limits
+
+The only ceiling is `--sticky-max-ips` (default 64), which clamps `number_`; there is no lease table to fill, so requests are never refused for capacity.
+
+The mapping is a hash, so two different sessions can land on the same address — a /16 block with 1,000 concurrent sessions collides a handful of times. Collisions are transient (the addresses move on at the next window) and only affect sessions within the same window. If they matter for your use, size `--cidr` generously or give each trust zone its own `--sticky-seed`.
 
 ### Examples
 

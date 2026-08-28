@@ -883,6 +883,15 @@ fn assign_ipv4_from_extension(
     cidr_range: Option<u8>,
     extension: Extension,
 ) -> Ipv4Addr {
+    // A leased address is bound verbatim, but only while it still belongs to the
+    // configured block. Re-checking here keeps a stale lease file from widening
+    // the outbound source range.
+    if let Extension::Bound(IpAddr::V4(addr)) = extension
+        && cidr.contains(&addr)
+    {
+        return addr;
+    }
+
     if let Some(combined) = extract_value_from_extension(extension) {
         match extension {
             Extension::TTL(_) | Extension::Session(_) => {
@@ -923,6 +932,14 @@ fn assign_ipv6_from_extension(
     cidr_range: Option<u8>,
     extension: Extension,
 ) -> Ipv6Addr {
+    // See `assign_ipv4_from_extension`: a leased address is only honoured while
+    // it remains inside the configured block.
+    if let Extension::Bound(IpAddr::V6(addr)) = extension
+        && cidr.contains(&addr)
+    {
+        return addr;
+    }
+
     if let Some(combined) = extract_value_from_extension(extension) {
         match extension {
             Extension::TTL(_) | Extension::Session(_) => {
@@ -1152,6 +1169,49 @@ mod tests {
             ipv6_address,
             std::net::Ipv6Addr::from([0x2001, 0x470, 0xe953, 0, 0, 0, 1, 0x2345])
         );
+    }
+
+    #[test]
+    fn bound_extension_is_used_verbatim_when_inside_the_cidr() {
+        let cidr_v4 = "10.6.0.0/16".parse::<Ipv4Cidr>().unwrap();
+        let leased_v4 = "10.6.42.7".parse::<Ipv4Addr>().unwrap();
+        assert_eq!(
+            assign_ipv4_from_extension(cidr_v4, None, Extension::Bound(leased_v4.into())),
+            leased_v4
+        );
+
+        let cidr_v6 = "2001:db8::/32".parse::<Ipv6Cidr>().unwrap();
+        let leased_v6 = "2001:db8:1234::99".parse::<Ipv6Addr>().unwrap();
+        assert_eq!(
+            assign_ipv6_from_extension(cidr_v6, None, Extension::Bound(leased_v6.into())),
+            leased_v6
+        );
+    }
+
+    #[test]
+    fn bound_extension_outside_the_cidr_falls_back_to_the_cidr() {
+        // A stale lease file must never widen the outbound source range.
+        let cidr = "10.6.0.0/16".parse::<Ipv4Cidr>().unwrap();
+        let foreign = "192.0.2.9".parse::<Ipv4Addr>().unwrap();
+
+        let assigned = assign_ipv4_from_extension(cidr, None, Extension::Bound(foreign.into()));
+        assert_ne!(assigned, foreign);
+        assert!(cidr.contains(&assigned), "{assigned} escaped {cidr}");
+    }
+
+    #[test]
+    fn bound_extension_of_the_other_family_is_ignored() {
+        let cidr = "10.6.0.0/16".parse::<Ipv4Cidr>().unwrap();
+        let v6 = "2001:db8::1".parse::<Ipv6Addr>().unwrap();
+
+        let assigned = assign_ipv4_from_extension(cidr, None, Extension::Bound(v6.into()));
+        assert!(cidr.contains(&assigned), "{assigned} escaped {cidr}");
+    }
+
+    #[test]
+    fn bound_extension_carries_no_hash_value() {
+        let leased = "10.6.42.7".parse::<Ipv4Addr>().unwrap();
+        assert!(extract_value_from_extension(Extension::Bound(leased.into())).is_none());
     }
 
     #[test]

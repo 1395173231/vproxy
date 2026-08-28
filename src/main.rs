@@ -13,6 +13,7 @@ mod rand;
 mod route;
 mod server;
 mod state;
+mod sticky;
 #[cfg(target_os = "linux")]
 mod systemd;
 
@@ -22,7 +23,10 @@ use cidr::IpCidr;
 use clap::{Args, Parser, Subcommand};
 use tracing::Level;
 
-use crate::connect::Fallback;
+use crate::{
+    connect::Fallback,
+    sticky::{Lifetime, parse_lifetime},
+};
 
 #[cfg(feature = "jemalloc")]
 #[global_allocator]
@@ -221,6 +225,64 @@ pub struct BootArgs {
     /// e.g. true.
     #[arg(long, default_value = "true", verbatim_doc_comment)]
     reuseaddr: Option<bool>,
+
+    /// Additional listen endpoint serving persistent sticky leases.
+    /// Speaks HTTP, HTTPS and SOCKS5 on the one port (auto-detected).
+    /// Requires --cidr and --sticky-secret, and must differ from --bind.
+    /// Callers select behaviour through the username:
+    ///   user_<id>-session_<sid>-lifetime_<dur>-number_<n>
+    /// e.g. 0.0.0.0:1081
+    #[arg(long, requires = "sticky_secret", verbatim_doc_comment)]
+    sticky_bind: Option<SocketAddr>,
+
+    /// Shared secret every sticky caller presents as its password.
+    /// Prefer the environment variable: a command line value is visible in `ps`.
+    #[arg(
+        long,
+        env = "VPROXY_STICKY_SECRET",
+        hide_env_values = true,
+        verbatim_doc_comment
+    )]
+    sticky_secret: Option<String>,
+
+    /// Default lease window when a username omits `lifetime_`.
+    /// Accepts 30s / 10m / 1h / 7d, a bare second count, or forever.
+    /// Windows align to the wall clock: a lease rotates when its window rolls
+    /// over, not after the requested span from first use.
+    /// e.g. 10m.
+    #[arg(
+        long,
+        default_value = "10m",
+        value_parser = parse_lifetime,
+        verbatim_doc_comment
+    )]
+    sticky_lifetime: Lifetime,
+
+    /// Maximum addresses one session may rotate through via `number_`.
+    /// Larger requests are clamped rather than refused.
+    /// e.g. 64.
+    #[arg(long, default_value = "64", verbatim_doc_comment)]
+    sticky_max_ips: usize,
+
+    /// Seed for the sticky address derivation.
+    /// The same seed always maps the same username onto the same address, in
+    /// any process and across restarts; changing it remaps every lease.
+    /// e.g. 1623175812345.
+    #[arg(
+        long,
+        default_value_t = sticky::DEFAULT_SEED,
+        env = "VPROXY_STICKY_SEED",
+        verbatim_doc_comment
+    )]
+    sticky_seed: u64,
+
+    /// TLS certificate file for the sticky port.
+    #[arg(long, requires = "sticky_tls_key", verbatim_doc_comment)]
+    sticky_tls_cert: Option<PathBuf>,
+
+    /// TLS private key file for the sticky port.
+    #[arg(long, requires = "sticky_tls_cert", verbatim_doc_comment)]
+    sticky_tls_key: Option<PathBuf>,
 
     #[command(subcommand)]
     proxy: Proxy,
